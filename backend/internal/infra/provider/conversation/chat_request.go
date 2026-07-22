@@ -61,12 +61,16 @@ func convertChatRequest(body []byte, model string) ([]byte, ResponseOptions, err
 	if len(tools) > 0 {
 		target["tools"] = mustJSON(tools)
 	}
-	if raw := source["tool_choice"]; !isEmptyJSON(raw) {
-		choice, err := convertChatToolChoice(raw)
-		if err != nil {
-			return nil, ResponseOptions{}, err
+	// Grok Build 严格校验：设置了 tool_choice 却没有 tools 会被上游拒绝（400 invalid-argument）。
+	// 与 /responses 适配器（responses_tool_choice.go）保持一致：无 tools 时丢弃 tool_choice。
+	if len(tools) > 0 {
+		if raw := source["tool_choice"]; !isEmptyJSON(raw) {
+			choice, err := convertChatToolChoice(raw)
+			if err != nil {
+				return nil, ResponseOptions{}, err
+			}
+			target["tool_choice"] = choice
 		}
-		target["tool_choice"] = choice
 	}
 	converted, err := json.Marshal(target)
 	return converted, ResponseOptions{StopSequences: stopSequences}, err
