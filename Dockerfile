@@ -4,12 +4,16 @@ ARG ALPINE_VERSION=3.23
 
 FROM --platform=$BUILDPLATFORM node:${NODE_VERSION}-alpine AS frontend-builder
 
+ARG NPM_REGISTRY=https://registry.npmjs.org
+ENV COREPACK_NPM_REGISTRY=${NPM_REGISTRY}
+
 WORKDIR /src/frontend
 RUN corepack enable
 
 COPY frontend/package.json frontend/pnpm-lock.yaml ./
 RUN --mount=type=cache,id=grok2api-pnpm,target=/pnpm/store \
     pnpm config set store-dir /pnpm/store && \
+    pnpm config set registry ${NPM_REGISTRY} && \
     pnpm fetch --frozen-lockfile
 
 RUN --mount=type=cache,id=grok2api-pnpm,target=/pnpm/store \
@@ -27,9 +31,14 @@ FROM --platform=$BUILDPLATFORM golang:${GO_VERSION}-alpine AS backend-builder
 
 ARG TARGETOS
 ARG TARGETARCH
+ARG GOPROXY=direct
+ARG BUILD_PROXY=
 
 WORKDIR /src/backend
 RUN apk add --no-cache ca-certificates git
+ENV GOPROXY=${GOPROXY} \
+    HTTP_PROXY=${BUILD_PROXY} \
+    HTTPS_PROXY=${BUILD_PROXY}
 
 COPY backend/go.mod backend/go.sum ./
 RUN --mount=type=cache,id=grok2api-go-mod,target=/go/pkg/mod,sharing=locked \
