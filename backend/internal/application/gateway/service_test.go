@@ -1489,6 +1489,76 @@ func TestGenerateImageUnlimitedAttemptsRetainsEgressRetry(t *testing.T) {
 	}
 }
 
+// TestGenerateImageRotatesAccountsOnTransportFailure 验证 fork 补丁：Web 生图遇到
+// 传输层临时故障（如 Imagine WebSocket close 1006）时，网关会在 maxAttempts 内换到
+// 另一个账号重试，最终成功——而不是像上游那样一次失败就返回 502。
+func TestGenerateImageRotatesAccountsOnTransportFailure(t *testing.T) {
+	ctx := context.Background()
+	database, err := relational.OpenSQLite(ctx, filepath.Join(t.TempDir(), "image-transport-rotate.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	if err := database.InitializeSchema(ctx); err != nil {
+		t.Fatal(err)
+	}
+	accountRepo := relational.NewAccountRepository(database)
+	modelRepo := relational.NewModelRepository(database)
+	auditRepo := relational.NewAuditRepository(database)
+	responseRepo := relational.NewResponseRepository(database)
+	now := time.Now().UTC()
+	const model = "grok-image-transport-rotate"
+	if err := modelRepo.UpsertRoutes(ctx, []modeldomain.Route{{
+		PublicID: model, Provider: account.ProviderWeb, UpstreamModel: model,
+		Capability: modeldomain.CapabilityImage, Enabled: true,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	var ids []uint64
+	for _, name := range []string{"image-transport-a", "image-transport-b"} {
+		credential, _, err := accountRepo.UpsertByIdentity(ctx, account.Credential{
+			Provider: account.ProviderWeb, AuthType: account.AuthTypeSSO, WebTier: account.WebTierSuper,
+			Name: name, SourceKey: name, EncryptedAccessToken: "encrypted",
+			Enabled: true, AuthStatus: account.AuthStatusActive, MaxConcurrent: 1,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := modelRepo.ReplaceAccountCapabilities(ctx, credential.ID, []string{model}, now); err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, credential.ID)
+	}
+	// 首个被选中的账号返回传输故障，重试换账号后成功。
+	adapter := &webImageStreamAdapter{transportFailRemaining: 1}
+	registry := provider.NewRegistry(adapter)
+	sticky := memory.NewStickyStore()
+	accountService := accountapp.NewService(accountRepo, auditRepo, memory.NewDeviceSessionStore(), sticky, registry, testCipher(t), nil)
+	selector := NewSelector(accountRepo, memory.NewConcurrencyLimiter(), sticky, registry, time.Hour, time.Second, time.Minute)
+	service := NewService(modelRepo, auditRepo, accountService, clientkeyapp.NewService(nil, nil, nil, 60, 4, nil), registry, selector, responseRepo, 3)
+
+	result, err := service.GenerateImage(ctx, ImageGenerationInput{
+		RequestID: "req-image-transport-rotate", ClientKey: clientkey.Key{ID: 1, Name: "image-key"},
+		PublicModel: model, Prompt: "test", Count: 1, ResponseFormat: "url",
+	})
+	if err != nil {
+		t.Fatalf("expected rotation to a healthy account to succeed, got %v", err)
+	}
+	_, _ = io.ReadAll(result.Body)
+	result.Finalize(Usage{}, "", "")
+	_ = result.Body.Close()
+	attempts := adapter.Attempts()
+	if len(attempts) != 2 {
+		t.Fatalf("attempts = %#v, want one transport-failure retry on a second account", attempts)
+	}
+	if attempts[0] == attempts[1] {
+		t.Fatalf("attempts = %#v, want the retry to switch accounts", attempts)
+	}
+	if attempts[0] != ids[0] && attempts[0] != ids[1] {
+		t.Fatalf("attempts = %#v, unexpected account ids (pool %#v)", attempts, ids)
+	}
+}
+
 func TestGatewayDoesNotPersistStatelessConsoleResponses(t *testing.T) {
 	ctx := context.Background()
 	database, err := relational.OpenSQLite(ctx, filepath.Join(t.TempDir(), "console-stateless.db"))
@@ -2439,8 +2509,10 @@ func TestImageStreamPropagatesWithoutTouchingChatQuota(t *testing.T) {
 	}); err == nil {
 		t.Fatal("expected image transport failure")
 	}
-	if attempts := adapter.Attempts(); len(attempts) != attemptsBeforeFailure+1 {
-		t.Fatalf("image failure switched accounts after generation started: %#v", attempts)
+	// Fork 行为：传输层故障时在 maxAttempts 内换账号重试。本请求两个账号都注入了
+	// 故障，于是主账号与备份账号各被尝试一次（+2），耗尽后才向客户端报错。
+	if attempts := adapter.Attempts(); len(attempts) != attemptsBeforeFailure+2 {
+		t.Fatalf("image failure did not rotate across the account pool: %#v", attempts)
 	}
 	logs, total, err = auditRepo.List(ctx, 0, 10)
 	if err != nil || total != 5 || len(logs) != 5 {
@@ -4108,9 +4180,10 @@ type webImageStreamAdapter struct {
 	editRequest        provider.ImageEditRequest
 	synced             chan string
 	failureEgress      *infraegress.Manager
-	attempts           []uint64
-	unauthorizedID     uint64
-	forbiddenRemaining int
+	attempts               []uint64
+	unauthorizedID         uint64
+	forbiddenRemaining     int
+	transportFailRemaining int
 }
 
 type webChatQuotaAdapter struct {
@@ -4178,7 +4251,14 @@ func (a *webImageStreamAdapter) GenerateImage(ctx context.Context, request provi
 	if forbidden {
 		a.forbiddenRemaining--
 	}
+	transportFail := a.transportFailRemaining > 0
+	if transportFail {
+		a.transportFailRemaining--
+	}
 	a.mu.Unlock()
+	if transportFail {
+		return nil, errors.New("simulated imagine transport failure")
+	}
 	if forbidden {
 		return &provider.Response{
 			StatusCode: http.StatusForbidden, Status: "403 Forbidden", Header: make(http.Header),

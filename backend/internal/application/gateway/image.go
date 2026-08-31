@@ -212,6 +212,13 @@ func (s *Service) executeImage(
 			lease, err = selection.Acquire(ctx, excluded, false)
 		}
 		if err != nil {
+			// 若本请求已经真正打到过上游并因传输故障重试到账号耗尽，返回诚实的
+			// upstream_unavailable（传输故障语义），而不是 selection 的冷却/配额码——
+			// 与聊天路径保留 lastFailure 的做法一致。
+			if lastCredentialError != nil {
+				writeFailureAudit(http.StatusBadGateway, "upstream_unavailable", lastCredentialFailure)
+				return nil, lastCredentialError
+			}
 			errorCode := "upstream_unavailable"
 			var selectionFailure *SelectionUnavailableError
 			if errors.As(err, &selectionFailure) {
@@ -242,8 +249,23 @@ func (s *Service) executeImage(
 				lease.Release()
 				continue
 			}
+			// 上游临时故障（如 Imagine WebSocket 被异常断开 close 1006）多为单账号问题：
+			// 与聊天路径（service.go transport-failure 分支）对齐，在 maxAttempts 内换下一个
+			// 账号重试，而不是一次失败就直接 502。media 后处理失败、context 取消、不可重试的
+			// 传输错误不在此列。
 			if !provider.IsMediaPostProcessingError(err) {
 				s.selector.MarkFailure(ctx, credential, 0, 0)
+				retryable := ctx.Err() == nil && !errors.Is(err, context.Canceled) && isRetryableTransportFailure(credential.Provider, err)
+				if retryable && attemptPolicy.hasNext(attempt) {
+					failedCredential := credential
+					lastCredentialFailure = &failedCredential
+					lastCredentialError = err
+					lease.Release()
+					// 清空本轮传输错误，否则下一轮循环顶部的 `if err == nil` 会跳过
+					// Acquire，导致换号重试失效。
+					err = nil
+					continue
+				}
 			}
 			lease.Release()
 			errorCode := "upstream_unavailable"
