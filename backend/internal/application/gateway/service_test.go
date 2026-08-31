@@ -1559,6 +1559,66 @@ func TestGenerateImageRotatesAccountsOnTransportFailure(t *testing.T) {
 	}
 }
 
+// TestGenerateImageCapsTransportFailureRetries 验证 fork 补丁的传输故障重试上限：当
+// grok 因请求本身在每个账号上都 close 1006（如提示词被拒），网关不会按 maxAttempts(=10)
+// 把整个池子挨个试一遍（那会让客户端干等 ~10min），而是止步于
+// imageTransportFailureAttempts 次尝试后快速返回 502。
+func TestGenerateImageCapsTransportFailureRetries(t *testing.T) {
+	ctx := context.Background()
+	database, err := relational.OpenSQLite(ctx, filepath.Join(t.TempDir(), "image-transport-cap.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	if err := database.InitializeSchema(ctx); err != nil {
+		t.Fatal(err)
+	}
+	accountRepo := relational.NewAccountRepository(database)
+	modelRepo := relational.NewModelRepository(database)
+	auditRepo := relational.NewAuditRepository(database)
+	responseRepo := relational.NewResponseRepository(database)
+	now := time.Now().UTC()
+	const model = "grok-image-transport-cap"
+	if err := modelRepo.UpsertRoutes(ctx, []modeldomain.Route{{
+		PublicID: model, Provider: account.ProviderWeb, UpstreamModel: model,
+		Capability: modeldomain.CapabilityImage, Enabled: true,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	// 六个健康账号，全部对传输故障可用——若无上限会被逐一试遍。
+	for _, name := range []string{"cap-a", "cap-b", "cap-c", "cap-d", "cap-e", "cap-f"} {
+		credential, _, err := accountRepo.UpsertByIdentity(ctx, account.Credential{
+			Provider: account.ProviderWeb, AuthType: account.AuthTypeSSO, WebTier: account.WebTierSuper,
+			Name: name, SourceKey: name, EncryptedAccessToken: "encrypted",
+			Enabled: true, AuthStatus: account.AuthStatusActive, MaxConcurrent: 1,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := modelRepo.ReplaceAccountCapabilities(ctx, credential.ID, []string{model}, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// 每次调用都注入传输故障，模拟请求本身被 grok 拒绝。
+	adapter := &webImageStreamAdapter{transportFailRemaining: 1000}
+	registry := provider.NewRegistry(adapter)
+	sticky := memory.NewStickyStore()
+	accountService := accountapp.NewService(accountRepo, auditRepo, memory.NewDeviceSessionStore(), sticky, registry, testCipher(t), nil)
+	selector := NewSelector(accountRepo, memory.NewConcurrencyLimiter(), sticky, registry, time.Hour, time.Second, time.Minute)
+	// maxAttempts=10：若不设传输故障上限，就会试满 10/6 个账号。
+	service := NewService(modelRepo, auditRepo, accountService, clientkeyapp.NewService(nil, nil, nil, 60, 4, nil), registry, selector, responseRepo, 10)
+
+	if _, err := service.GenerateImage(ctx, ImageGenerationInput{
+		RequestID: "req-image-transport-cap", ClientKey: clientkey.Key{ID: 1, Name: "image-key"},
+		PublicModel: model, Prompt: "test", Count: 1, ResponseFormat: "url",
+	}); err == nil {
+		t.Fatal("expected the request to fail after the bounded transport retries")
+	}
+	if attempts := adapter.Attempts(); len(attempts) != imageTransportFailureAttempts {
+		t.Fatalf("attempts = %#v, want capped at %d transport-failure tries", attempts, imageTransportFailureAttempts)
+	}
+}
+
 func TestGatewayDoesNotPersistStatelessConsoleResponses(t *testing.T) {
 	ctx := context.Background()
 	database, err := relational.OpenSQLite(ctx, filepath.Join(t.TempDir(), "console-stateless.db"))

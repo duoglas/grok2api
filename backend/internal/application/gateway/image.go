@@ -17,6 +17,13 @@ import (
 	"github.com/chenyme/grok2api/backend/internal/pkg/requestmeta"
 )
 
+// imageTransportFailureAttempts 限制传输层故障（如 Imagine WebSocket close 1006）触发的
+// 换号重试总次数。单账号偶发抖动靠 1 次换号即可恢复；而 grok 因请求本身（如提示词被内容
+// 策略拒绝）掐断连接时，会在每个账号上以相同方式失败——此时每次尝试要耗到 imageTimeout 附近
+// （约 75s），若放任按 routing.maxAttempts(=10) 轮换会让客户端干等 ~10min。故传输故障单独设
+// 一个很小的上限，把最坏等待压到约 2 次尝试；账号选择/配额类的轮换仍走完整 maxAttempts。
+const imageTransportFailureAttempts = 2
+
 // ImageGenerationInput 表示图片生成用例已经完成协议校验后的输入。
 type ImageGenerationInput struct {
 	RequestID      string
@@ -204,6 +211,7 @@ func (s *Service) executeImage(
 	var response *provider.Response
 	var lastCredentialFailure *accountdomain.Credential
 	var lastCredentialError error
+	transportFailures := 0
 	for attempt := 0; attemptPolicy.allows(attempt); attempt++ {
 		if selection == nil {
 			selection, err = s.selector.beginSelectionSessionForKey(ctx, route.Provider, route.ID, route.UpstreamModel, quotaMode, "", excluded, false, key.AccountScope())
@@ -255,7 +263,10 @@ func (s *Service) executeImage(
 			// 传输错误不在此列。
 			if !provider.IsMediaPostProcessingError(err) {
 				s.selector.MarkFailure(ctx, credential, 0, 0)
-				retryable := ctx.Err() == nil && !errors.Is(err, context.Canceled) && isRetryableTransportFailure(credential.Provider, err)
+				transportFailures++
+				retryable := ctx.Err() == nil && !errors.Is(err, context.Canceled) &&
+					isRetryableTransportFailure(credential.Provider, err) &&
+					transportFailures < imageTransportFailureAttempts
 				if retryable && attemptPolicy.hasNext(attempt) {
 					failedCredential := credential
 					lastCredentialFailure = &failedCredential
